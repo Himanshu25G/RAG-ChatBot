@@ -1,30 +1,28 @@
 # RAG-ChatBot — Multi-Utility RAG Chatbot
 
-A conversational AI assistant that combines **PDF-based Retrieval-Augmented Generation (RAG)** with a set of **agentic tools** (calculator, live stock prices, weather, web search, date/time), built on **LangGraph**, **LangChain**, and **Streamlit**.
+A conversational AI assistant that combines **persistent PDF-based Retrieval-Augmented Generation (RAG)** with **agentic tools** (calculator, live stock prices, weather, web search, date/time, and optional GitHub MCP tools), built on **LangGraph**, **LangChain**, and **Streamlit**.
 
-Upload a PDF into any chat thread and the bot will answer questions grounded in that document — or fall back to its tools for anything else, all while keeping persistent, per-thread conversation history.
+Upload one or more PDFs into any chat thread and the bot will answer questions grounded in those documents with page citations — or fall back to its tools for anything else, all while persisting conversation history and vector stores across restarts.
 
 ---
 
 ## ✨ Features
 
-- **PDF Q&A (RAG)** — Upload a PDF per chat thread; it's chunked, embedded, and indexed in FAISS so the bot can answer questions grounded in that document instead of guessing from memory.
-- **Tool-using agent** — A LangGraph agent that decides when to call a tool vs. answer directly:
-  - 🧮 Calculator (add / subtract / multiply / divide)
+- **Persistent Multi-Format RAG** — Upload multiple files per chat thread (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.tsv`, `.txt`, `.md`, `.json`, `.jsonl`, `.yaml`, `.yml`, `.html`, `.xml`, code/logs), index **Web URLs**, or paste **raw text/notes** directly. Everything is chunked, embedded in FAISS, and persisted under `vector_stores/<thread_id>/` across restarts.
+- **Tool-using agent** — A LangGraph agent that decides when to call tools vs. answer directly:
+  - 🧮 Calculator (`add`, `sub`, `mul`, `div`)
   - 📈 Live stock quotes via Alpha Vantage
-  - 🌦️ Current weather via wttr.in
+  - 🌦️ Current weather via wttr.in (HTTPS, concise metrics)
   - 🔎 Web search via DuckDuckGo
   - 🕒 Current date & time
-  - 📄 PDF retrieval tool (thread-aware)
-- **Persistent multi-thread chat** — Each conversation is a separate thread with its own history, checkpointed to SQLite via LangGraph's `SqliteSaver`, so past chats survive a restart.
-- **Streaming Streamlit UI** — Responses stream token-by-token, with a live status indicator showing which tool is currently being used.
-- **Thread switcher** — Sidebar lists all past conversations; click one to reload it.
+  - 📄 Thread-aware PDF retrieval (`rag_tool`)
+  - 🐙 Optional GitHub MCP tools (when `GITHUB_PAT` is set)
+- **Persistent multi-thread chat** — Conversation checkpoints and thread titles/timestamps are persisted to SQLite (`chatbot.db`), with sidebar thread switching and deletion.
+- **Streaming Streamlit UI** — Markdown-formatted responses stream token-by-token, with live status updates showing which tool is running.
 
 ---
 
 ## 🏗️ How it works
-
-The backend is a small LangGraph state machine with one LLM node and one tools node:
 
 ```mermaid
 flowchart LR
@@ -33,30 +31,8 @@ flowchart LR
     Tools --> Chat
     Chat -- final answer --> End([END])
     Chat -.checkpointed by.-> DB[(SQLite<br/>chatbot.db)]
+    Tools -.queries.-> VS[(FAISS<br/>vector_stores/)]
 ```
-
-1. A user message enters the graph at `chat_node`, where the LLM (with all tools bound) either answers directly or requests a tool call.
-2. `tools_condition` routes to the `tools` node when a tool call is present; the tool result is fed back into `chat_node`.
-3. Every turn is checkpointed per `thread_id` in a local SQLite database, which is how conversation history and thread switching work.
-4. PDF retrievers are built on upload (`ingest_pdf`) and kept in an in-memory, per-thread dictionary that the `rag_tool` queries using the active thread's `thread_id`.
-
----
-
-## 🧰 Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Agent orchestration | [LangGraph](https://github.com/langchain-ai/langgraph) (`StateGraph`, `ToolNode`, `tools_condition`) |
-| LLM framework | [LangChain](https://github.com/langchain-ai/langchain) (core + community) |
-| Chat model | `ChatOllama` via **Ollama Cloud** (`gemma4:cloud`) |
-| Embeddings | `OllamaEmbeddings` (`qwen3-embedding:0.6b`) via a **local** Ollama instance |
-| Vector store | FAISS (MMR search, `k=5`, `fetch_k=20`) |
-| PDF parsing | `PyPDFLoader` + `RecursiveCharacterTextSplitter` (1000-char chunks, 200 overlap) |
-| Conversation memory | `langgraph-checkpoint-sqlite` (`SqliteSaver`) |
-| Web search | DuckDuckGo (`ddgs`) |
-| Stock data | Alpha Vantage `GLOBAL_QUOTE` API |
-| Weather data | wttr.in |
-| Frontend | Streamlit |
 
 ---
 
@@ -66,11 +42,44 @@ flowchart LR
 RAG-ChatBot/
 ├── backend/
 │   ├── __init__.py
-│   └── rag_chat.py       # LangGraph agent, tools, PDF ingestion, checkpointing
+│   ├── config.py              # Environment config, model & RAG parameters
+│   ├── db.py                  # SQLite connection, thread metadata & LangGraph SqliteSaver
+│   ├── agent.py               # ChatState, dynamic system prompt, compiled LangGraph graph
+│   ├── rag_chat.py            # Public backend facade
+│   ├── rag/
+│   │   ├── __init__.py        # Public RAG API exports
+│   │   ├── embedding_model.py # OllamaEmbeddings setup
+│   │   ├── vector_store.py    # Persistent per-thread FAISS store & metadata
+│   │   ├── retriever.py       # MMR retriever builder & cache
+│   │   ├── ingest.py          # Splitting & ingestion workflows (file/URL/text)
+│   │   ├── pdf_store.py       # Backward-compatible RAG facade
+│   │   └── loaders/
+│   │       ├── __init__.py    # Extension registry & unified loader entrypoint
+│   │       ├── text.py        # Text, markdown, code & pasted-notes loaders
+│   │       ├── pdf.py         # PDF loader (PyPDFLoader)
+│   │       ├── tabular.py     # CSV / TSV row-batched loaders
+│   │       ├── structured.py  # JSON / JSONL / YAML loaders
+│   │       ├── markup.py      # HTML / XML loaders
+│   │       ├── office.py      # DOCX / XLSX archive loaders
+│   │       └── web.py         # HTTP/HTTPS web URL loader
+│   └── tools/
+│       ├── __init__.py        # Combined tool registry
+│       ├── local_tools.py     # Calculator, stock, weather, search, date/time, rag_tool
+│       └── mcp_client.py      # Resilient async-to-sync GitHub MCP tool loader
 ├── frontend/
-│   └── rag_stream.py     # Streamlit chat UI
+│   ├── __init__.py
+│   ├── state.py               # Streamlit session state, history filtering, thread helpers
+│   ├── sidebar.py             # Sidebar UI: New Chat, tabbed data inputs, thread list & delete
+│   └── rag_stream.py          # Main Streamlit chat entrypoint
+├── tests/
+│   ├── __init__.py
+│   ├── test_loaders.py        # Multi-format file, URL & pasted-text loader unit tests
+│   ├── test_tools.py          # Tool & MCP wrapper unit tests
+│   ├── test_pdf_store.py      # Persistent FAISS ingestion/merge/delete tests
+│   └── test_frontend.py       # Streamlit AppTest UI & thread-switching tests
+├── .env.example
 ├── requirements.txt
-├── LICENSE                # Apache-2.0
+├── LICENSE                    # Apache-2.0
 └── .gitignore
 ```
 
@@ -79,92 +88,43 @@ RAG-ChatBot/
 ## ✅ Prerequisites
 
 - Python 3.10+
-- [Ollama](https://ollama.com) installed locally, with the embedding model pulled:
+- [Ollama](https://ollama.com) installed locally with the embedding model pulled:
   ```bash
   ollama pull qwen3-embedding:0.6b
   ```
-- An Ollama Cloud–enabled account (the chat model is called against `https://ollama.com`) — sign in locally with:
-  ```bash
-  ollama signin
-  ```
-- A free [Alpha Vantage](https://www.alphavantage.co/support/#api-key) API key (for the stock price tool)
+- An Ollama Cloud account signed in locally (`ollama signin`) for `gemma4:cloud`
+- A free [Alpha Vantage](https://www.alphavantage.co/support/#api-key) API key (for stock quotes)
+- Optional: A GitHub Personal Access Token (`GITHUB_PAT`) for GitHub MCP tools
 
 ---
 
-## 🚀 Installation
+## 🚀 Installation & Running
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/Himanshu25G/RAG-ChatBot.git
-   cd RAG-ChatBot
-   ```
-
-2. **Create a virtual environment and install dependencies**
+1. **Create & activate a virtual environment, then install dependencies**
    ```bash
    python -m venv venv
    source venv/bin/activate      # Windows: venv\Scripts\activate
-
    pip install -r requirements.txt
    ```
 
-3. **Configure environment variables**
-
-   Create a `.env` file in the project root:
-   ```env
-   ALPHA_VANTAGE_KEY=your_alpha_vantage_api_key
+2. **Configure environment variables**
+   Copy `.env.example` to `.env` and fill in your keys:
+   ```bash
+   cp .env.example .env
    ```
 
-4. **Run the app** (from the project root, so `chatbot.db` is created there)
+3. **Run the app** (from the project root)
    ```bash
    streamlit run frontend/rag_stream.py
    ```
 
-   The app will open at `http://localhost:8501`.
-
----
-
-## 💬 Usage
-
-1. On launch, a new chat thread is created automatically (visible as a UUID in the sidebar).
-2. Optionally upload a PDF from the sidebar — once indexed, the bot will answer questions grounded in it.
-3. Ask anything in the chat box:
-   - *"What does section 3 of the PDF say about X?"* → uses the RAG tool
-   - *"What's 245 * 12?"* → uses the calculator
-   - *"Price of TSLA?"* → uses the stock tool
-   - *"Weather in Pune right now?"* → uses the weather tool
-   - *"Latest news on the RBI repo rate"* → uses web search
-   - *"What's today's date?"* → uses the date/time tool
-4. Click **New Chat** to start a fresh thread, or pick any past conversation from the sidebar to resume it.
-
----
-
-## 🛠️ Available Tools
-
-| Tool | Description | Backing service |
-|---|---|---|
-| `calculator` | Basic arithmetic (`add`, `sub`, `mul`, `div`) | — |
-| `get_stock_price` | Latest quote for a ticker symbol | Alpha Vantage |
-| `rag_tool` | Retrieves relevant chunks from the PDF uploaded for the current thread | FAISS (local) |
-| `get_current_weather` | Current weather for a location | wttr.in |
-| `get_current_date_time` | Current date and time | — |
-| DuckDuckGo search | General web search | DuckDuckGo (`ddgs`) |
-
----
-
-## ⚠️ Notes & Limitations
-
-- PDF retrievers are held **in memory** (`_THREAD_RETRIEVERS`), not persisted to disk — re-uploading is needed after a server restart, even though chat history itself survives via SQLite.
-- The chat model is served via **Ollama Cloud**, so an internet connection and a signed-in Ollama account are required even though embeddings run locally.
-- `chatbot.db` (and its `-wal`/`-shm` files) are created at runtime and are already excluded via `.gitignore`.
+4. **Run the test suite**
+   ```bash
+   python -m unittest discover -s tests -v
+   ```
 
 ---
 
 ## 📄 License
 
 Licensed under the **Apache License 2.0** — see [LICENSE](./LICENSE) for details.
-
----
-
-## 🙌 Acknowledgements
-
-Built with [LangChain](https://www.langchain.com/), [LangGraph](https://www.langchain.com/langgraph), [Ollama](https://ollama.com), and [Streamlit](https://streamlit.io).

@@ -1,121 +1,58 @@
-import uuid
+"""Main Streamlit chat application entrypoint."""
 
 import os
 import sys
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__),"..")))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+import streamlit as st
 
-from backend.rag_chat import (
-    chatbot,
-    ingest_pdf,
-    retrieve_all_threads,
-    thread_document_metadata,
+from backend.rag_chat import chatbot, thread_document_metadata, upsert_thread
+from frontend.sidebar import render_sidebar
+from frontend.state import (
+    _extract_text,
+    init_session_state,
+    remove_thread,
+    switch_thread,
 )
 
+st.set_page_config(page_title="RAG-ChatBot", page_icon="💬")
 
-# =========================== Utilities ===========================
-def generate_thread_id():
-    return uuid.uuid4()
-
-
-def reset_chat():
-    thread_id = generate_thread_id()
-    st.session_state["thread_id"] = thread_id
-    add_thread(thread_id)
-    st.session_state["message_history"] = []
-
-
-def add_thread(thread_id):
-    if thread_id not in st.session_state["chat_threads"]:
-        st.session_state["chat_threads"].append(thread_id)
-
-
-def load_conversation(thread_id):
-    state = chatbot.get_state(config={"configurable": {"thread_id": thread_id}})
-    return state.values.get("messages", [])
-
-
-# ======================= Session Initialization ===================
-if "message_history" not in st.session_state:
-    st.session_state["message_history"] = []
-
-if "thread_id" not in st.session_state:
-    st.session_state["thread_id"] = generate_thread_id()
-
-if "chat_threads" not in st.session_state:
-    st.session_state["chat_threads"] = retrieve_all_threads()
-
-if "ingested_docs" not in st.session_state:
-    st.session_state["ingested_docs"] = {}
-
-add_thread(st.session_state["thread_id"])
-
+init_session_state()
 thread_key = str(st.session_state["thread_id"])
-thread_docs = st.session_state["ingested_docs"].setdefault(thread_key, {})
-threads = st.session_state["chat_threads"][::-1]
-selected_thread = None
 
-# ============================ Sidebar ============================
-st.sidebar.title("LangGraph PDF Chatbot")
-st.sidebar.markdown(f"**Thread ID:** `{thread_key}`")
+selected_thread, deleted_thread = render_sidebar(thread_key)
 
-if st.sidebar.button("New Chat", use_container_width=True):
-    reset_chat()
+if deleted_thread:
+    remove_thread(deleted_thread)
     st.rerun()
 
-if thread_docs:
-    latest_doc = list(thread_docs.values())[-1]
-    st.sidebar.success(
-        f"Using `{latest_doc.get('filename')}` "
-        f"({latest_doc.get('chunks')} chunks from {latest_doc.get('documents')} pages)"
-    )
-else:
-    st.sidebar.info("PDF indexed yet.")
+if selected_thread:
+    switch_thread(selected_thread)
+    st.rerun()
 
+# ============================ Main Chat ===========================
+st.title("RAG-ChatBot")
 
-uploaded_pdf = st.sidebar.file_uploader("Upload a PDF for this chat", type=["pdf"])
-if uploaded_pdf:
-    if uploaded_pdf.name in thread_docs:
-        st.sidebar.info(f"`{uploaded_pdf.name}` already processed for this chat.")
-    else:
-        with st.sidebar.status("Indexing PDF…", expanded=True) as status_box:
-            summary = ingest_pdf(
-                uploaded_pdf.getvalue(),
-                thread_id=thread_key,
-                filename=uploaded_pdf.name,
-            )
-            thread_docs[uploaded_pdf.name] = summary
-            status_box.update(label="✅ PDF indexed", state="complete", expanded=False)
+doc_meta = thread_document_metadata(thread_key)
+if doc_meta:
+    st.caption(f"Sources: {doc_meta.get('filename')}")
 
-            
-
-st.sidebar.subheader("Past conversations")
-if not threads:
-    st.sidebar.write("No past conversations yet.")
-else:
-    for thread_id in threads:
-        if st.sidebar.button(str(thread_id), key=f"side-thread-{thread_id}"):
-            selected_thread = thread_id
-
-# ============================ Main Layout ========================
-st.title("Multi Utility Chatbot")
-
-# Chat area
 for message in st.session_state["message_history"]:
     with st.chat_message(message["role"]):
-        st.text(message["content"])
+        st.markdown(message["content"])
 
-user_input = st.chat_input("Ask about your document or use tools")
+user_input = st.chat_input("Ask anything…")
 
 if user_input:
     st.session_state["message_history"].append({"role": "user", "content": user_input})
-    with st.chat_message("user"):
-        st.text(user_input)
+    upsert_thread(thread_key, title=user_input)
 
-    CONFIG = {
+    with st.chat_message("user"):
+        st.markdown(user_input)
+
+    config = {
         "configurable": {"thread_id": thread_key},
         "metadata": {"thread_id": thread_key},
         "run_name": "chat_turn",
@@ -127,53 +64,45 @@ if user_input:
         def ai_only_stream():
             for message_chunk, _ in chatbot.stream(
                 {"messages": [HumanMessage(content=user_input)]},
-                config=CONFIG,
+                config=config,
                 stream_mode="messages",
             ):
-                if isinstance(message_chunk, ToolMessage):
-                    tool_name = getattr(message_chunk, "name", "tool")
-                    if status_holder["box"] is None:
-                        status_holder["box"] = st.status(
-                            f"🔧 Using `{tool_name}` …", expanded=True
-                        )
-                    else:
-                        status_holder["box"].update(
-                            label=f"🔧 Using `{tool_name}` …",
-                            state="running",
-                            expanded=True,
-                        )
-
                 if isinstance(message_chunk, AIMessage):
-                    yield message_chunk.content
+                    tool_calls = getattr(message_chunk, "tool_calls", None) or []
+                    tool_chunks = getattr(message_chunk, "tool_call_chunks", None) or []
+                    active_names = [
+                        tc.get("name")
+                        for tc in (*tool_calls, *tool_chunks)
+                        if isinstance(tc, dict) and tc.get("name")
+                    ]
+                    if active_names:
+                        label = f"Using {active_names[0]}…"
+                        if status_holder["box"] is None:
+                            status_holder["box"] = st.status(label, expanded=False)
+                        else:
+                            status_holder["box"].update(label=label, state="running")
 
-        ai_message = st.write_stream(ai_only_stream())
+                    text_chunk = _extract_text(message_chunk.content)
+                    if text_chunk:
+                        yield text_chunk
 
-        if status_holder["box"] is not None:
-            status_holder["box"].update(
-                label="✅ Tool finished", state="complete", expanded=False
-            )
+                elif isinstance(message_chunk, ToolMessage):
+                    tool_name = getattr(message_chunk, "name", "tool")
+                    label = f"Used {tool_name}"
+                    if status_holder["box"] is None:
+                        status_holder["box"] = st.status(label, expanded=False)
+                    else:
+                        status_holder["box"].update(label=label, state="running")
 
-    st.session_state["message_history"].append(
-        {"role": "assistant", "content": ai_message}
-    )
-
-    doc_meta = thread_document_metadata(thread_key)
-    if doc_meta:
-        st.caption(
-            f"Document indexed: {doc_meta.get('filename')} "
-            f"(chunks: {doc_meta.get('chunks')}, pages: {doc_meta.get('documents')})"
-        )
-
-st.divider()
-
-if selected_thread:
-    st.session_state["thread_id"] = selected_thread
-    messages = load_conversation(selected_thread)
-
-    temp_messages = []
-    for msg in messages:
-        role = "user" if isinstance(msg, HumanMessage) else "assistant"
-        temp_messages.append({"role": role, "content": msg.content})
-    st.session_state["message_history"] = temp_messages
-    st.session_state["ingested_docs"].setdefault(str(selected_thread), {})
-    st.rerun()
+        try:
+            ai_message = st.write_stream(ai_only_stream())
+            if status_holder["box"] is not None:
+                status_holder["box"].update(label="Done", state="complete", expanded=False)
+            if ai_message:
+                st.session_state["message_history"].append(
+                    {"role": "assistant", "content": ai_message}
+                )
+        except Exception as exc:
+            if status_holder["box"] is not None:
+                status_holder["box"].update(label="Error", state="error")
+            st.error(f"Error: {exc}")

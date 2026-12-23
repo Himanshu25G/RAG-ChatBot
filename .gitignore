@@ -1,4 +1,4 @@
-rag
+/rag/
 .env
 
 frontend/chatbot.db
@@ -6,6 +6,9 @@ frontend/chatbot.db-shm
 frontend/chatbot.db-wal
 
 chatbot.db
+chatbot.db-shm
+chatbot.db-wal
+vector_stores/
 
 
 
